@@ -22,7 +22,7 @@ def call_openrouter_model(prompt, model=TARGET_MODEL):
     调用 OpenRouter 指定模型，而非默认的 openrouter/free
     """
     # API 端点
-    url = "https://openrouter.ai/api/v1/chat/completions"
+    url = "https://router.openrouter.ai/api/v1/chat/completions"
     
     # 请求头（必须包含 API 密钥和模型指定）
     headers = {

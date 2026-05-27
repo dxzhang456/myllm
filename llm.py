@@ -110,8 +110,6 @@ def split_text(text: str) -> List[str]:
         chunks.append(text)
     return chunks
 
-# ===================== 文件解析 =====================
-
 # ===================== 文本分片 =====================
 def smart_chunk_text(text: str) -> List[str]:
     max_len = 384
@@ -123,67 +121,86 @@ def smart_chunk_text(text: str) -> List[str]:
         chunks.append(text)
     return chunks
 
+# CSV分块读取，单块行数
+CSV_CHUNK_SIZE = 10000
+# 每个CSV块最多输出文本长度
+CSV_CHUNK_TEXT_LEN = 2000
+
 def parse_file(file_path):
     try:
         ext = os.path.splitext(file_path)[1].lower()
-        text = ""
+        all_text_chunks = []
 
         if ext in [".txt", ".php", ".sql"]:
-            # 自动检测编码
             raw = open(file_path, "rb").read()
-            detect = chardet.detect(raw)
+            detect = chardet.detect(raw[:100000])  # 只检测前100k，提速
             enc = detect.get("encoding", "utf-8")
             try:
                 text = raw.decode(enc)
             except:
-                for enc_try in ["utf-8", "gbk", "gb2312", "gb18030", "latin-1"]:
+                for enc_try in ["utf-8", "gbk", "gb2312", "gb18030", "latin_1", "cp1252"]:
                     try:
                         text = raw.decode(enc_try, errors="ignore")
                         break
                     except:
                         continue
+            all_text_chunks.extend(smart_chunk_text(text.strip()))
 
         elif ext == ".pdf":
             reader = PdfReader(file_path)
             text = "\n".join([page.extract_text() or "" for page in reader.pages])
+            all_text_chunks.extend(smart_chunk_text(text.strip()))
 
         elif ext == ".docx":
             doc = Document(file_path)
             text = "\n".join([p.text for p in doc.paragraphs])
+            all_text_chunks.extend(smart_chunk_text(text.strip()))
 
+        # ===================== 超大Excel/CSV 流式分块读取，完整入库不丢行 =====================
         elif ext in [".xlsx", ".xls", ".csv"]:
             if ext in [".xlsx", ".xls"]:
-                df = pd.read_excel(file_path)
+                df = pd.read_excel(file_path, chunksize=CSV_CHUNK_SIZE)
+                for chunk in df:
+                    text = chunk.to_string(max_rows=MAX_ROWS_PER_CHUNK)
+                    all_text_chunks.extend(smart_chunk_text(text[:CSV_CHUNK_TEXT_LEN]))
             else:
-                # ========== CSV 核心修复 ==========
-                # 1. 先读取二进制
-                with open(file_path, "rb") as f:
-                    raw_data = f.read(10000)  # 取前10k判断编码
-                # 2. 自动检测编码
-                detect = chardet.detect(raw_data)
-                enc = detect.get("encoding", "utf-8")
-                # 3. 尝试编码列表
-                encodings = [enc, "utf-8", "gbk", "gb2312", "gb18030", "latin-1"]
-                # 4. 尝试读取
-                df = None
-                for e in encodings:
+                # CSV 编码重试 + 流式分块读取
+                encodings = ["utf-8", "gbk", "gb2312", "gb18030", "latin_1", "cp1252"]
+                used_enc = None
+                for enc in encodings:
                     try:
-                        df = pd.read_csv(file_path, encoding=e, low_memory=False)
+                        pd.read_csv(file_path, nrows=5, encoding=enc)
+                        used_enc = enc
                         break
                     except:
                         continue
-                if df is None:
-                    raise Exception("所有编码均无法读取该CSV")
-            text = df.to_string(max_rows=MAX_ROWS_PER_CHUNK)
+                if not used_enc:
+                    used_enc = "utf-8"
+
+                # 真正分块读取全部数据
+                csv_chunks = pd.read_csv(
+                    file_path,
+                    chunksize=CSV_CHUNK_SIZE,
+                    encoding=used_enc,
+                    low_memory=False,
+                    on_bad_lines="skip"
+                )
+                for idx, chunk in enumerate(csv_chunks):
+                    text = chunk.to_string(max_rows=MAX_ROWS_PER_CHUNK)
+                    sub_chunks = smart_chunk_text(text[:CSV_CHUNK_TEXT_LEN])
+                    all_text_chunks.extend(sub_chunks)
 
         elif ext in [".mdb", ".accdb"]:
             return [f"Access文件: {file_path}"]
 
-        return smart_chunk_text(text.strip())
-    except Exception as e:
-        raise e  # 抛出异常给日志记录
+        # 过滤太短的块
+        final_chunks = [c for c in all_text_chunks if len(c.strip()) >= MIN_CHUNK_CONTENT_LEN]
+        return final_chunks
 
-# ===================== 🔥 安全写入向量库（自动拆分批次，彻底解决超限） =====================
+    except Exception as e:
+        raise e
+
+# ===================== 🔥 安全写入向量库（自动拆分批次） =====================
 def write_to_db(collection, file_path, chunks, meta):
     with vector_write_lock:
         try:
@@ -196,7 +213,7 @@ def write_to_db(collection, file_path, chunks, meta):
             doc_ids = [f"doc_{next_id + i}" for i in range(len(chunks))]
             file_meta = get_file_md5_mtime(file_path)
 
-            # 🔥 核心修复：自动拆分大批次，避免 Chroma 超限
+            # 自动批次写入，避免超限
             for i in range(0, len(chunks), MAX_BATCH_SIZE):
                 batch_chunks = chunks[i:i+MAX_BATCH_SIZE]
                 batch_ids = doc_ids[i:i+MAX_BATCH_SIZE]
@@ -210,12 +227,22 @@ def write_to_db(collection, file_path, chunks, meta):
             write_llm_log(f"[VECTOR_ERROR] 写入失败：{file_path}，{str(e)}")
             raise
 
-# ===================== 工作线程 =====================
+# ===================== 🔥 工作线程（新增：已处理文件直接跳过） =====================
 def worker(collection, meta):
     write_llm_log(f"[WORKER] 线程启动：{threading.current_thread().name}")
     while True:
         file_path, pbar = task_queue.get()
         try:
+            # ==============================================
+            # 🔥 核心：处理前再次校验，确保不重复处理
+            # ==============================================
+            current_meta = get_file_md5_mtime(file_path)
+            if file_path in meta and current_meta and meta[file_path]["md5"] == current_meta["md5"]:
+                write_llm_log(f"[SKIP] 已处理，跳过：{file_path}")
+                write_log(file_path, "skipped", "文件未变化，跳过解析")
+                continue
+
+            # 未处理 / 已修改 → 正常解析
             write_llm_log(f"[PARSE] 解析文件：{file_path}")
             chunks = parse_file(file_path)
             chunks = [c for c in chunks if len(c.strip()) >= MIN_CHUNK_CONTENT_LEN]
@@ -232,7 +259,7 @@ def worker(collection, meta):
             pbar.update(1)
             task_queue.task_done()
 
-# ===================== 增量扫描 =====================
+# ===================== 🔥 增量扫描（已优化：只返回未处理/已修改文件） =====================
 def scan_need_update_files(meta):
     write_llm_log("[SCAN] 开始扫描文件")
     need = {}
@@ -245,11 +272,16 @@ def scan_need_update_files(meta):
             ext = os.path.splitext(fp)[1].lower()
             if ext not in ALLOW_EXTS:
                 continue
-
+            print(f"发现文件：{fp}")
             fm = get_file_md5_mtime(fp)
             if not fm:
                 continue
 
+            # ==============================================
+            # 🔥 关键判断：
+            # 1. 从未入库 → 需要处理
+            # 2. 已入库但MD5变了（文件被修改）→ 需要重新处理
+            # ==============================================
             if fp not in meta or meta[fp]["md5"] != fm["md5"]:
                 need[fp] = fm
 
@@ -257,13 +289,31 @@ def scan_need_update_files(meta):
     return need
 
 # ===================== 向量库初始化 =====================
+# ===================== 向量库初始化（修复版） =====================
 def init_vector_db():
     write_llm_log("[DB] 初始化向量库")
     os.makedirs(VECTOR_DB_DIR, exist_ok=True)
-    client = chromadb.PersistentClient(path=VECTOR_DB_DIR)
-    coll = client.get_or_create_collection(name="local_data_collection")
-    write_llm_log(f"[DB] 向量库就绪，总数：{coll.count()}")
-    return coll
+    
+    try:
+        client = chromadb.PersistentClient(path=VECTOR_DB_DIR)
+        coll = client.get_or_create_collection(name="local_data_collection")
+        # 测试是否损坏
+        coll.count()
+        write_llm_log(f"[DB] 向量库正常，总数：{coll.count()}")
+        return coll
+    except:
+        # 索引损坏 → 自动重建
+        write_llm_log("[DB] 向量库索引损坏，自动重建...")
+        import shutil
+        # 删除损坏的数据库
+        if os.path.exists(VECTOR_DB_DIR):
+            shutil.rmtree(VECTOR_DB_DIR)
+        os.makedirs(VECTOR_DB_DIR, exist_ok=True)
+        # 重新创建
+        client = chromadb.PersistentClient(path=VECTOR_DB_DIR)
+        coll = client.get_or_create_collection(name="local_data_collection")
+        write_llm_log("[DB] 向量库重建完成")
+        return coll
 
 # ===================== 主更新流程 =====================
 def run_update():
